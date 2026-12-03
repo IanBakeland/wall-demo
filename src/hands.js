@@ -149,6 +149,6 @@ export function updateHands(hands, { track, mouse, video, view }, dt, now) {
     h.pos.lerp(h.target, 1 - Math.pow(1 - CFG.handSmooth, dt * 60));
     h.pinch += (h.pinchT - h.pinch) * Math.min(1, dt * 10);
     _vel.subVectors(h.pos, _prev).divideScalar(Math.max(dt, 1e-3)).clampLength(0, 12);
-    h.vel.lerp(_vel, 0.3);
+    h.vel.lerp(_vel, 1 - Math.pow(0.7, dt * 60)); // 30 % per 60 Hz frame, independent of refresh rate
   }
 }

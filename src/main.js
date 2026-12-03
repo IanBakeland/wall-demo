@@ -192,7 +192,7 @@ function frame(now) {
   sim.step(time, dt);
   particles.update(nodes);
   renderer.render(scene, camera);
-  cards.update(hands, nodes, toScreen);
+  cards.update(hands, nodes, toScreen, dt);
   sound.update(hands, nodes, view, dt);
   overlay.draw({ hands, cardSlots: cards.slots, toScreen, view, debug, trackingOn: tracking.on });
   updateStats(now);

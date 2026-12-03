@@ -9,7 +9,7 @@ import { swatch } from './swatches.js';
 const CARD_WIDTH = 280;   // must match .card width in src/styles.css
 const OPEN_AT = 0.65;     // pinch needed to open…
 const CLOSE_AT = 0.35;    // …and to stay open (hysteresis: a half-open pinch doesn't flicker)
-const FOLLOW = 0.25;      // how quickly the card glides after the hand (per frame)
+const FOLLOW = 0.25;      // how quickly the card glides after the hand (share per 60 Hz frame)
 
 export function createCards(count, { onOpen }) {
   const slots = Array.from({ length: count }, () => {
@@ -32,7 +32,8 @@ export function createCards(count, { onOpen }) {
     el.querySelector('.opens').textContent = `opened ${n.opens}×`;
   }
 
-  function update(hands, nodes, toScreen) {
+  function update(hands, nodes, toScreen, dt) {
+    const follow = 1 - Math.pow(1 - FOLLOW, dt * 60); // same glide speed at 60, 120 or 144 Hz
     hands.forEach((h, i) => {
       const slot = slots[i];
       const want = h.active && h.pinch > (slot.open ? CLOSE_AT : OPEN_AT);
@@ -58,7 +59,7 @@ export function createCards(count, { onOpen }) {
       const right = hx + 40 + CARD_WIDTH < innerWidth - 16;
       const x = right ? hx + 40 : hx - 40 - CARD_WIDTH;
       const y = clamp(hy - height / 2, 16, innerHeight - height - 16);
-      slot.x += (x - slot.x) * FOLLOW; slot.y += (y - slot.y) * FOLLOW;
+      slot.x += (x - slot.x) * follow; slot.y += (y - slot.y) * follow;
       slot.el.style.transform = `translate(${slot.x}px, ${slot.y}px)`;
       // Where the leader line from the material meets the card (src/overlay.js).
       slot.anchorX = right ? slot.x : slot.x + CARD_WIDTH;
