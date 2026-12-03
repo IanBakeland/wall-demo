@@ -60,8 +60,8 @@
   },
   "devDependencies": {
     "@mediapipe/tasks-vision": "0.10.14",
-    "electron": "^35.0.0",
-    "electron-builder": "^26.0.12",
+    "electron": "^45.3.3",
+    "electron-builder": "^26.18.0",
     "three": "0.160.0"
   }
 }
