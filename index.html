@@ -58,8 +58,8 @@
 </style>
 <script type="importmap">
 { "imports": {
-  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
-  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  "three": "./vendor/three/build/three.module.js",
+  "three/addons/": "./vendor/three/addons/"
 } }
 </script>
 </head>
@@ -84,7 +84,9 @@
     <kbd>R</kbd><span>reset collective memory</span>
     <kbd>S</kbd><span>sound on/off (best with headphones)</span>
     <kbd>T</kbd><span>dark / light background</span>
+    <kbd>F</kbd><span>fullscreen on/off</span>
     <kbd>H</kbd><span>hide this panel</span>
+    <kbd>Shift+W</kbd><span>test watchdog recovery</span>
   </div>
 </div>
 <div id="hint">Move your mouse through the cloud (hold to open a material) · or start hand tracking</div>
@@ -459,8 +461,8 @@ window.addEventListener('pointerup', () => { mouse.down = false; });
 
 const video = document.getElementById('video');
 const preview = document.getElementById('preview'), pctx = preview.getContext('2d');
-const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
-const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const MP = new URL('./vendor/mediapipe', location.href).href;
+const MODEL = new URL('./vendor/models/hand_landmarker.task', location.href).href;
 const track = { on: false, starting: false, stream: null, landmarker: null, lastVT: -1, found: 0 };
 
 async function toggleTracking() {
@@ -926,13 +928,172 @@ function drawOverlay() {
   }
 }
 
-// ─── UI ─────────────────────────────────────────────────────────────────────
+// ─── UI & Watchdog ──────────────────────────────────────────────────────────
 const statsEl = document.getElementById('stats'), msgEl = document.getElementById('msg');
 const panel = document.getElementById('panel'), camBtn = document.getElementById('camBtn');
 const soundBtn = document.getElementById('soundBtn');
 soundBtn.addEventListener('click', toggleSound);
 function setMsg(s) { msgEl.textContent = s; }
 camBtn.addEventListener('click', toggleTracking);
+
+const STORAGE_KEY = 'aaw_wall_watchdog_state_v1';
+const restartCount = +params.get('restarts') || 0;
+const watchdog = {
+  lastFrameTime: performance.now(),
+  frameCount: 0,
+  firstFrameSent: false,
+  lowFpsSeconds: 0,
+  restarting: false,
+  simulatedFreeze: false,
+  status: restartCount > 0 ? `active (${restartCount}× recovered)` : 'active',
+};
+
+function saveAppState() {
+  try {
+    const state = {
+      ts: Date.now(),
+      theme: CFG.theme,
+      mirror: CFG.mirror,
+      panelHidden: panel.classList.contains('hidden'),
+      debug,
+      trackOn: track.on,
+      nodes: nodes.map(n => ({ mem: +n.mem.toFixed(4), opens: n.opens })),
+    };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch (_) {}
+}
+
+function restoreAppState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return;
+    const state = JSON.parse(raw);
+    if (state.theme === 'dark' || state.theme === 'light') CFG.theme = state.theme;
+    if (typeof state.mirror === 'boolean') CFG.mirror = state.mirror;
+    if (state.panelHidden) panel.classList.add('hidden');
+    if (typeof state.debug === 'boolean') debug = state.debug;
+    if (Array.isArray(state.nodes) && state.nodes.length === nodes.length) {
+      state.nodes.forEach((saved, i) => {
+        if (typeof saved.mem === 'number') nodes[i].mem = clamp(saved.mem, 0, 1);
+        if (typeof saved.opens === 'number') nodes[i].opens = saved.opens;
+      });
+      pointsMat.uniforms.uMem.value = nodes.map(n => n.mem);
+    }
+    if (state.trackOn && !track.on) {
+      setTimeout(() => { if (!track.on) toggleTracking(); }, 400);
+    }
+  } catch (_) {}
+}
+
+function triggerWatchdogRecovery(reason) {
+  if (watchdog.restarting) return;
+  watchdog.restarting = true;
+  watchdog.status = `recovering (${reason})…`;
+  saveAppState();
+  if (window.electronWatchdog) {
+    window.electronWatchdog.log('warn', `Triggering recovery: ${reason}`);
+    window.electronWatchdog.requestRestart(reason);
+  } else {
+    const nextUrl = new URL(location.href);
+    nextUrl.searchParams.set('restarts', String(restartCount + 1));
+    nextUrl.searchParams.set('theme', CFG.theme);
+    location.replace(nextUrl.href);
+  }
+}
+
+// 1. WebGL Context Loss & GPU Error listeners
+canvas.addEventListener('webglcontextlost', e => {
+  e.preventDefault();
+  triggerWatchdogRecovery('webgl-context-lost');
+});
+canvas.addEventListener('webglcontextcreationerror', () => {
+  triggerWatchdogRecovery('webgl-context-creation-error');
+});
+if (gpuErr) {
+  setTimeout(() => triggerWatchdogRecovery('gpu-computation-init-error'), 500);
+}
+
+// 2. Global Uncaught Error & Promise Rejection Watchdog
+window.addEventListener('error', e => {
+  if (window.electronWatchdog) {
+    window.electronWatchdog.log('error', `Uncaught error: ${e.message}`);
+  }
+  if (performance.now() - watchdog.lastFrameTime > 1500) {
+    triggerWatchdogRecovery(`runtime-error:${e.message || 'unknown'}`);
+  }
+});
+window.addEventListener('unhandledrejection', e => {
+  if (window.electronWatchdog) {
+    window.electronWatchdog.log('error', `Unhandled rejection: ${String(e.reason)}`);
+  }
+});
+
+// 3. Periodic Watchdog Timer (checks render loop stall, WebGL context, FPS, memory)
+setInterval(() => {
+  if (watchdog.restarting) return;
+  const now = performance.now();
+  const frameAgeMs = now - watchdog.lastFrameTime;
+
+  saveAppState();
+
+  const gl = renderer.getContext();
+  if (!gl || gl.isContextLost()) {
+    triggerWatchdogRecovery('gl-context-lost-check');
+    return;
+  }
+
+  // Render loop stalled for > 3.5 seconds
+  if (frameAgeMs > 3500) {
+    triggerWatchdogRecovery(`render-loop-stalled-${Math.round(frameAgeMs)}ms`);
+    return;
+  }
+
+  // Sustained critically low FPS (< 3 FPS for 8 consecutive seconds)
+  if (fps < 3) {
+    watchdog.lowFpsSeconds += 1;
+    if (watchdog.lowFpsSeconds >= 8) {
+      triggerWatchdogRecovery('sustained-low-fps');
+      return;
+    }
+  } else {
+    watchdog.lowFpsSeconds = 0;
+  }
+
+  // Preventive memory check if JS heap approaches limit
+  if (performance.memory && performance.memory.jsHeapSizeLimit > 0) {
+    const ratio = performance.memory.usedJSHeapSize / performance.memory.jsHeapSizeLimit;
+    if (ratio > 0.88) {
+      triggerWatchdogRecovery('preventive-heap-limit');
+      return;
+    }
+  }
+
+  // Send heartbeat to Electron Main Process Watchdog
+  if (window.electronWatchdog) {
+    window.electronWatchdog.sendHeartbeat({
+      fps: Math.round(fps),
+      frameCount: watchdog.frameCount,
+      theme: CFG.theme,
+      restarts: restartCount,
+    });
+  }
+}, 1000);
+
+// Expose test helper for simulating a Three.js failure
+function simulateThreeJsFailure(mode = 'freeze') {
+  setMsg(`Simulating Three.js ${mode} — Watchdog will auto-recover…`);
+  if (mode === 'context-lost') {
+    const ext = renderer.getContext().getExtension('WEBGL_lose_context');
+    if (ext) ext.loseContext();
+    else triggerWatchdogRecovery('simulated-context-loss');
+  } else {
+    watchdog.simulatedFreeze = true;
+    setTimeout(() => triggerWatchdogRecovery('simulated-render-stall'), 1800);
+  }
+}
+window.dataWeb.watchdog = watchdog;
+window.dataWeb.simulateCrash = simulateThreeJsFailure;
+
 let fps = 60, lastStats = 0;
 function updateStats(now) {
   if (now - lastStats < 300) return;
@@ -943,17 +1104,22 @@ function updateStats(now) {
     `particles    ${(COUNT / 1000).toFixed(0)}k · ${nodes.length} materials\n` +
     `hands        ${track.on ? track.found + ' tracked' : 'camera off'}${!track.found && mouse.inside ? ' · mouse' : ''}\n` +
     `remembered   ${remembered} materials\n` +
-    `sound        ${sound.on ? 'on' : 'off'}`;
+    `sound        ${sound.on ? 'on' : 'off'}\n` +
+    `watchdog     ${watchdog.status}`;
 }
 window.addEventListener('keydown', e => {
+  if (e.key === 'W' && e.shiftKey) {
+    simulateThreeJsFailure('freeze');
+    return;
+  }
   switch (e.key.toLowerCase()) {
     case 'c': toggleTracking(); break;
     case 'd': debug = !debug; break;
     case 'm': CFG.mirror = !CFG.mirror; break;
-    case 'h': panel.classList.toggle('hidden'); break;
-    case 'r': nodes.forEach(n => { n.mem = 0; }); break;
+    case 'h': panel.classList.toggle('hidden'); saveAppState(); break;
+    case 'r': nodes.forEach(n => { n.mem = 0; n.opens = 0; }); saveAppState(); break;
     case 's': toggleSound(); break;
-    case 't': applyTheme(CFG.theme === 'dark' ? 'light' : 'dark'); break;
+    case 't': applyTheme(CFG.theme === 'dark' ? 'light' : 'dark'); saveAppState(); break;
   }
 });
 
@@ -972,8 +1138,11 @@ resize();
 // ─── Main loop ──────────────────────────────────────────────────────────────
 let last = performance.now(), time = 0;
 function frame(now) {
-  const dt = Math.min(1 / 30, (now - last) / 1000);
+  if (watchdog.simulatedFreeze) return;
+  const rawDt = (now - last) / 1000;
+  const dt = Number.isFinite(rawDt) && rawDt > 0 ? Math.min(1 / 30, rawDt) : 0.016;
   last = now; time += dt;
+  if (!Number.isFinite(time) || time > 1e6) time = 0;
   fps += (1 / Math.max(dt, 1e-3) - fps) * 0.05;
   updateHands(dt, now);
   updateMemory(dt);
@@ -987,8 +1156,22 @@ function frame(now) {
   updateSound();
   drawOverlay();
   updateStats(now);
+
+  watchdog.lastFrameTime = performance.now();
+  watchdog.frameCount += 1;
+  if (!watchdog.firstFrameSent && watchdog.frameCount >= 2) {
+    watchdog.firstFrameSent = true;
+    if (window.electronWatchdog) {
+      window.electronWatchdog.notifyFirstFrame({
+        theme: CFG.theme,
+        particles: COUNT,
+        restarts: restartCount,
+      });
+    }
+  }
   requestAnimationFrame(frame);
 }
+restoreAppState();
 applyTheme(CFG.theme);
 requestAnimationFrame(frame);
 </script>
