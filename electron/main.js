@@ -1,72 +1,49 @@
-const {
-  app,
-  BrowserWindow,
-  ipcMain,
-  protocol,
-  session,
-  powerSaveBlocker,
-} = require('electron');
+// Electron main process: owns the wall window and keeps it alive 24/7.
+//
+// The renderer (index.html + src/) sends a heartbeat every second. If heartbeats stop,
+// the renderer crashes, or the GPU process dies, we build a *new* hidden window, wait
+// until it has drawn real particles, show it on top, and only then destroy the old one.
+// Visitors therefore never see a blank screen during recovery ("shadow window swap").
+const { app, BrowserWindow, ipcMain, protocol, session, powerSaveBlocker } = require('electron');
 const path = require('path');
-const fs = require('fs');
+const { handleRequest } = require('./protocol');
 
-// ─── Chromium / GPU Stability Flags for 24/7 Exhibition Wall ────────────────
-app.commandLine.appendSwitch('ignore-gpu-blocklist');
+const ROOT = path.join(__dirname, '..');
+
+// ─── Chromium flags for an unattended exhibition wall ───────────────────────
+app.commandLine.appendSwitch('ignore-gpu-blocklist');              // use the GPU even on "blocklisted" drivers
 app.commandLine.appendSwitch('enable-gpu-rasterization');
-app.commandLine.appendSwitch('disable-renderer-backgrounding');
-app.commandLine.appendSwitch('disable-background-timer-throttling');
-app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');    // keep full speed when not focused
+app.commandLine.appendSwitch('disable-background-timer-throttling'); // watchdog timers must keep ticking
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows'); // the hidden replacement window must render
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
-app.commandLine.appendSwitch('js-flags', '--expose-gc');
 
-// Register custom privileged scheme so ES Modules, ImportMaps, Fetch API,
-// WebAssembly streaming (MediaPipe), and Camera (getUserMedia) work 100% offline
-// without opening any network port or triggering Windows Firewall popups.
-protocol.registerSchemesAsPrivileged([
-  {
-    scheme: 'app',
-    privileges: {
-      standard: true,
-      secure: true,
-      supportFetchAPI: true,
-      corsEnabled: true,
-      stream: true,
-      bypassCSP: true,
-    },
-  },
-]);
+// Must be registered before app 'ready'. `standard` + `secure` make app:// behave like https,
+// which ES modules, fetch, WebAssembly streaming and getUserMedia (camera) require.
+protocol.registerSchemesAsPrivileged([{
+  scheme: 'app',
+  privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
+}]);
 
-const MIME_TYPES = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.mjs': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.wasm': 'application/wasm',
-  '.task': 'application/octet-stream',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.svg': 'image/svg+xml',
-  '.ico': 'image/x-icon',
+const WATCHDOG = {
+  checkIntervalMs: 1500,       // how often we check renderer health
+  heartbeatTimeoutMs: 6500,    // no heartbeat for this long = frozen renderer
+  startupGraceMs: 12000,       // max time for the first window to render its first frame
+  swapReadyTimeoutMs: 4500,    // show the replacement anyway if its first frame takes longer
+  minRestartCooldownMs: 2500,  // avoid restart storms
+  maxHighResFailures: 2,       // after this many GPU failures, drop from 448² (200k) to 256² (65k) particles
+  stableAfterMs: 15000,        // running this long without trouble resets the GPU failure counter
 };
-
-// ─── Watchdog Configuration & State ─────────────────────────────────────────
-const WATCHDOG_CFG = {
-  checkIntervalMs: 1500,        // How often Main checks renderer health
-  heartbeatTimeoutMs: 6500,     // Max time without renderer heartbeat before restart
-  startupGraceMs: 12000,        // Max time for initial load + first Three.js frame
-  swapReadyTimeoutMs: 4500,     // Max wait for replacement window's first frame before showing
-  minRestartCooldownMs: 2500,   // Cooldown between consecutive restarts
-  maxHighResFailures: 2,        // Fallback from n=448 (200k) to n=256 (65k) after repeated GPU errors
-};
+const BG_COLOR = { dark: '#1f1f26', light: '#ece6d3' }; // matches the CSS backgrounds, avoids a flash
 
 let activeWindow = null;
 let replacementWindow = null;
+let finalizePendingSwap = null; // set while a replacement window is waiting for its first frame
 let watchdogTimer = null;
 let powerSaveId = null;
 let isQuitting = false;
 
-const watchdogState = {
+const state = {
   lastHeartbeat: Date.now(),
   windowCreatedAt: Date.now(),
   firstFrameReceived: false,
@@ -76,37 +53,32 @@ const watchdogState = {
   consecutiveGpuFailures: 0,
   particleSize: 448,
   theme: 'dark',
-  lastFps: 60,
 };
 
-function logWatchdog(level, msg, meta = {}) {
-  const ts = new Date().toISOString();
+function log(level, msg, meta = {}) {
   const extra = Object.keys(meta).length ? ` ${JSON.stringify(meta)}` : '';
-  console.log(`[Watchdog ${ts}] [${level.toUpperCase()}] ${msg}${extra}`);
+  console.log(`[Watchdog ${new Date().toISOString()}] [${level.toUpperCase()}] ${msg}${extra}`);
 }
 
-function getThemeBgColor(theme) {
-  return theme === 'light' ? '#ece6d3' : '#1f1f26';
+// The renderer reads these query parameters on startup (see src/config.js).
+function appUrl() {
+  const params = new URLSearchParams({
+    n: state.particleSize,
+    theme: state.theme,
+    restarts: state.restartCount,
+  });
+  return `app://bundle/index.html?${params}`;
 }
 
-function buildAppUrl() {
-  const params = new URLSearchParams();
-  params.set('n', String(watchdogState.particleSize));
-  params.set('theme', watchdogState.theme);
-  params.set('restarts', String(watchdogState.restartCount));
-  return `app://bundle/index.html?${params.toString()}`;
-}
-
-// ─── Window Creation & Seamless Zero-Blank-Screen Swap ──────────────────────
-function createWallWindow({ showImmediately = false, bounds = null, isFullScreen = false } = {}) {
+// ─── Windows ────────────────────────────────────────────────────────────────
+function createWallWindow({ show = false, bounds = null, fullscreen = false } = {}) {
   const win = new BrowserWindow({
-    width: bounds ? bounds.width : 1440,
-    height: bounds ? bounds.height : 900,
-    x: bounds ? bounds.x : undefined,
-    y: bounds ? bounds.y : undefined,
-    fullscreen: isFullScreen,
-    show: showImmediately,
-    backgroundColor: getThemeBgColor(watchdogState.theme),
+    width: 1440,
+    height: 900,
+    ...bounds,
+    fullscreen,
+    show,
+    backgroundColor: BG_COLOR[state.theme],
     autoHideMenuBar: true,
     title: 'Data Web · Architect@Work',
     webPreferences: {
@@ -114,35 +86,35 @@ function createWallWindow({ showImmediately = false, bounds = null, isFullScreen
       contextIsolation: true,
       nodeIntegration: false,
       backgroundThrottling: false,
-      webgl: true,
     },
   });
 
-  // Attach Chromium-level crash & hang listeners to this window
-  win.webContents.on('render-process-gone', (_event, details) => {
-    if (isQuitting || win !== activeWindow) return;
-    logWatchdog('error', 'Renderer process gone', details);
+  // Only the visible window may trigger a restart; a crashing replacement is caught
+  // by the swap timeout + heartbeat check instead.
+  const isActive = () => !isQuitting && win === activeWindow;
+
+  win.webContents.on('render-process-gone', (_e, details) => {
+    if (!isActive()) return;
+    log('error', 'Renderer process gone', details);
     triggerSeamlessRestart(`render-process-gone:${details.reason}`);
   });
-
   win.webContents.on('unresponsive', () => {
-    if (isQuitting || win !== activeWindow) return;
-    logWatchdog('warn', 'Window became unresponsive');
+    if (!isActive()) return;
+    log('warn', 'Window became unresponsive');
     triggerSeamlessRestart('window-unresponsive');
   });
-
-  win.webContents.on('did-fail-load', (_event, errorCode, errorDescription) => {
-    if (isQuitting || win !== activeWindow) return;
-    logWatchdog('error', 'Window failed to load', { errorCode, errorDescription });
-    setTimeout(() => {
-      if (!win.isDestroyed()) win.loadURL(buildAppUrl());
-    }, 500);
+  win.webContents.on('did-fail-load', (_e, errorCode, errorDescription) => {
+    if (!isActive()) return;
+    log('error', 'Window failed to load', { errorCode, errorDescription });
+    setTimeout(() => { if (!win.isDestroyed()) win.loadURL(appUrl()); }, 500);
   });
 
-  // Keyboard shortcuts for fullscreen / kiosk control
+  // Fullscreen is handled here (not in the page) because only the main process can
+  // toggle native fullscreen. preventDefault() stops the key from reaching the page.
   win.webContents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
-    if (input.key === 'F11' || (input.key.toLowerCase() === 'f' && !input.control && !input.meta && !input.alt)) {
+    const plainF = input.key.toLowerCase() === 'f' && !input.control && !input.meta && !input.alt;
+    if (input.key === 'F11' || plainF) {
       win.setFullScreen(!win.isFullScreen());
       event.preventDefault();
     } else if (input.key === 'Escape' && win.isFullScreen()) {
@@ -156,264 +128,170 @@ function createWallWindow({ showImmediately = false, bounds = null, isFullScreen
     if (win === replacementWindow) replacementWindow = null;
   });
 
-  win.loadURL(buildAppUrl());
+  win.loadURL(appUrl());
   return win;
 }
 
 /**
- * Spawns a new hidden BrowserWindow in the background, waits until Three.js
- * renders its first GPU particle frame, then swaps it over the old window
- * before destroying the old window. Result: 0ms of empty screen.
+ * Shadow window swap: build a hidden replacement with the same bounds, wait for its
+ * 'watchdog:first-frame' message (or a timeout), show it, then destroy the old window.
+ * The old window keeps showing its last frame the whole time, so the screen never blanks.
  */
 function triggerSeamlessRestart(reason = 'unknown') {
   if (isQuitting) return;
   const now = Date.now();
-  if (watchdogState.restartInProgress) {
-    logWatchdog('info', `Restart already in progress (ignoring ${reason})`);
+  if (state.restartInProgress || now - state.lastRestartAt < WATCHDOG.minRestartCooldownMs) {
+    log('info', `Restart skipped (in progress or cooling down): ${reason}`);
     return;
   }
-  if (now - watchdogState.lastRestartAt < WATCHDOG_CFG.minRestartCooldownMs) {
-    logWatchdog('info', `Restart cooldown active (ignoring ${reason})`);
-    return;
-  }
+  state.restartInProgress = true;
+  state.lastRestartAt = now;
+  state.restartCount += 1;
 
-  watchdogState.restartInProgress = true;
-  watchdogState.lastRestartAt = now;
-  watchdogState.restartCount += 1;
-
-  if (reason.includes('gpu') || reason.includes('context-lost') || reason.includes('webgl')) {
-    watchdogState.consecutiveGpuFailures += 1;
-    if (watchdogState.consecutiveGpuFailures >= WATCHDOG_CFG.maxHighResFailures && watchdogState.particleSize > 256) {
-      watchdogState.particleSize = 256;
-      logWatchdog('warn', 'Falling back to safe particle resolution (n=256) after repeated GPU errors');
+  // Repeated GPU trouble usually means the machine can't sustain 200k particles: degrade gracefully.
+  if (/gpu|context-lost|webgl/.test(reason)) {
+    state.consecutiveGpuFailures += 1;
+    if (state.consecutiveGpuFailures >= WATCHDOG.maxHighResFailures && state.particleSize > 256) {
+      state.particleSize = 256;
+      log('warn', 'Falling back to 256² particles after repeated GPU errors');
     }
   }
+  log('warn', `Seamless restart #${state.restartCount}`, { reason });
 
-  logWatchdog('warn', `Initiating seamless restart #${watchdogState.restartCount}`, { reason });
-
-  const oldWin = activeWindow;
-  const hasOldWin = oldWin && !oldWin.isDestroyed();
-  const bounds = hasOldWin ? oldWin.getBounds() : null;
-  const isFullScreen = hasOldWin ? oldWin.isFullScreen() : false;
-
+  const oldWin = activeWindow && !activeWindow.isDestroyed() ? activeWindow : null;
   const nextWin = createWallWindow({
-    showImmediately: !hasOldWin,
-    bounds,
-    isFullScreen,
+    show: !oldWin, // nothing on screen to hide behind → show straight away
+    bounds: oldWin ? oldWin.getBounds() : null,
+    fullscreen: oldWin ? oldWin.isFullScreen() : false,
   });
   replacementWindow = nextWin;
 
   let swapped = false;
-  const finalizeSwap = (swapTrigger) => {
+  const finalize = (trigger) => {
     if (swapped || isQuitting) return;
     swapped = true;
     clearTimeout(fallbackTimer);
+    finalizePendingSwap = null;
+    state.restartInProgress = false;
+    if (nextWin.isDestroyed()) return;
 
-    if (nextWin.isDestroyed()) {
-      watchdogState.restartInProgress = false;
-      return;
-    }
-
-    logWatchdog('info', `Completing seamless window swap (${swapTrigger})`);
-
+    log('info', `Completing window swap (${trigger})`);
     activeWindow = nextWin;
     replacementWindow = null;
-    watchdogState.windowCreatedAt = Date.now();
-    watchdogState.lastHeartbeat = Date.now();
-    watchdogState.firstFrameReceived = true;
-    watchdogState.restartInProgress = false;
-
-    nextWin.setBackgroundColor(getThemeBgColor(watchdogState.theme));
+    state.windowCreatedAt = state.lastHeartbeat = Date.now();
+    state.firstFrameReceived = true;
+    nextWin.setBackgroundColor(BG_COLOR[state.theme]);
     nextWin.show();
     nextWin.focus();
-
-    // Destroy old window after new window is visible on screen
-    if (hasOldWin && !oldWin.isDestroyed()) {
-      setTimeout(() => {
-        if (!oldWin.isDestroyed()) {
-          oldWin.destroy();
-        }
-      }, 120);
-    }
+    // Small delay so the compositor has shown the new window before the old one disappears.
+    if (oldWin) setTimeout(() => { if (!oldWin.isDestroyed()) oldWin.destroy(); }, 120);
   };
-
-  // Fallback timeout in case first-frame IPC takes too long
-  const fallbackTimer = setTimeout(() => {
-    finalizeSwap('timeout-fallback');
-  }, WATCHDOG_CFG.swapReadyTimeoutMs);
-
-  nextWin.once('ready-to-show', () => {
-    if (!hasOldWin) finalizeSwap('ready-to-show-no-old-win');
-  });
-
-  nextWin.__finalizeSwap = finalizeSwap;
+  const fallbackTimer = setTimeout(() => finalize('timeout-fallback'), WATCHDOG.swapReadyTimeoutMs);
+  finalizePendingSwap = finalize;
+  if (!oldWin) nextWin.once('ready-to-show', () => finalize('ready-to-show'));
 }
 
-// ─── Main Process Watchdog Loop ─────────────────────────────────────────────
 function startWatchdogLoop() {
-  if (watchdogTimer) clearInterval(watchdogTimer);
-
+  clearInterval(watchdogTimer);
   watchdogTimer = setInterval(() => {
-    if (isQuitting || watchdogState.restartInProgress) return;
-
+    if (isQuitting || state.restartInProgress) return;
     if (!activeWindow || activeWindow.isDestroyed()) {
-      logWatchdog('warn', 'No active window detected, creating new window');
+      log('warn', 'No active window, creating one');
       triggerSeamlessRestart('missing-active-window');
       return;
     }
-
     const now = Date.now();
-    const sinceHeartbeat = now - watchdogState.lastHeartbeat;
-    const sinceCreated = now - watchdogState.windowCreatedAt;
-
-    // 1. Check startup timeout (Three.js never rendered first frame)
-    if (!watchdogState.firstFrameReceived && sinceCreated > WATCHDOG_CFG.startupGraceMs) {
-      logWatchdog('error', `Startup timeout (${sinceCreated}ms without first Three.js frame)`);
+    const sinceCreated = now - state.windowCreatedAt;
+    const sinceHeartbeat = now - state.lastHeartbeat;
+    if (!state.firstFrameReceived && sinceCreated > WATCHDOG.startupGraceMs) {
+      log('error', `Startup timeout (${sinceCreated}ms without a first frame)`);
       triggerSeamlessRestart('startup-timeout');
-      return;
-    }
-
-    // 2. Check heartbeat timeout (Three.js loop stalled or renderer thread frozen)
-    if (watchdogState.firstFrameReceived && sinceHeartbeat > WATCHDOG_CFG.heartbeatTimeoutMs) {
-      logWatchdog('error', `Heartbeat missed for ${sinceHeartbeat}ms`);
+    } else if (state.firstFrameReceived && sinceHeartbeat > WATCHDOG.heartbeatTimeoutMs) {
+      log('error', `Heartbeat missed for ${sinceHeartbeat}ms`);
       triggerSeamlessRestart('heartbeat-timeout');
     }
-  }, WATCHDOG_CFG.checkIntervalMs);
+  }, WATCHDOG.checkIntervalMs);
 }
 
-// ─── IPC Handlers from Renderer Watchdog ────────────────────────────────────
+// ─── IPC from the renderer watchdog (see electron/preload.js) ───────────────
 ipcMain.on('watchdog:heartbeat', (event, payload = {}) => {
-  const senderWin = BrowserWindow.fromWebContents(event.sender);
-  if (!senderWin) return;
-
-  if (senderWin === activeWindow) {
-    watchdogState.lastHeartbeat = Date.now();
-    watchdogState.firstFrameReceived = true;
-    if (typeof payload.fps === 'number') watchdogState.lastFps = payload.fps;
-    if (payload.theme) {
-      watchdogState.theme = payload.theme;
-      if (!activeWindow.isDestroyed()) {
-        activeWindow.setBackgroundColor(getThemeBgColor(payload.theme));
-      }
-    }
-    // Reset consecutive GPU failure counter once running smoothly for >15s
-    if (Date.now() - watchdogState.windowCreatedAt > 15000 && watchdogState.consecutiveGpuFailures > 0) {
-      watchdogState.consecutiveGpuFailures = 0;
-    }
+  if (BrowserWindow.fromWebContents(event.sender) !== activeWindow) return;
+  state.lastHeartbeat = Date.now();
+  state.firstFrameReceived = true;
+  if (payload.theme && payload.theme !== state.theme && BG_COLOR[payload.theme]) {
+    state.theme = payload.theme;
+    activeWindow.setBackgroundColor(BG_COLOR[state.theme]);
+  }
+  if (state.consecutiveGpuFailures > 0 && Date.now() - state.windowCreatedAt > WATCHDOG.stableAfterMs) {
+    state.consecutiveGpuFailures = 0;
   }
 });
 
 ipcMain.on('watchdog:first-frame', (event, payload = {}) => {
-  const senderWin = BrowserWindow.fromWebContents(event.sender);
-  if (!senderWin) return;
-
-  if (payload.theme) watchdogState.theme = payload.theme;
-
-  if (senderWin === replacementWindow && typeof senderWin.__finalizeSwap === 'function') {
-    senderWin.__finalizeSwap('first-frame-rendered');
-  } else if (senderWin === activeWindow) {
-    watchdogState.firstFrameReceived = true;
-    watchdogState.lastHeartbeat = Date.now();
-    if (!activeWindow.isVisible()) {
-      activeWindow.show();
-      activeWindow.focus();
-    }
-    logWatchdog('info', 'Active window rendered first Three.js frame', payload);
+  const sender = BrowserWindow.fromWebContents(event.sender);
+  if (BG_COLOR[payload.theme]) state.theme = payload.theme;
+  if (sender && sender === replacementWindow && finalizePendingSwap) {
+    finalizePendingSwap('first-frame-rendered');
+  } else if (sender && sender === activeWindow) {
+    state.firstFrameReceived = true;
+    state.lastHeartbeat = Date.now();
+    if (!activeWindow.isVisible()) { activeWindow.show(); activeWindow.focus(); }
+    log('info', 'Active window rendered first frame', payload);
   }
 });
 
-ipcMain.on('watchdog:request-restart', (_event, { reason } = {}) => {
-  logWatchdog('warn', `Renderer requested restart: ${reason}`);
+ipcMain.on('watchdog:request-restart', (_e, { reason } = {}) => {
+  log('warn', `Renderer requested restart: ${reason}`);
   triggerSeamlessRestart(`renderer-request:${reason || 'unspecified'}`);
 });
 
-ipcMain.on('watchdog:log', (_event, { level = 'info', message = '', meta = {} } = {}) => {
-  logWatchdog(level, `[Renderer] ${message}`, meta);
+ipcMain.on('watchdog:log', (_e, { level = 'info', message = '', meta = {} } = {}) => {
+  log(level, `[Renderer] ${message}`, meta);
 });
 
-// ─── App Lifecycle & Protocol Setup ─────────────────────────────────────────
+// ─── App lifecycle ──────────────────────────────────────────────────────────
 app.whenReady().then(() => {
-  // 1. Serve local files via app://bundle/... with accurate MIME types
   protocol.handle('app', async (request) => {
-    try {
-      const url = new URL(request.url);
-      let relPath = decodeURIComponent(url.pathname);
-      if (relPath === '/' || relPath === '') relPath = '/index.html';
-
-      const safePath = path.normalize(relPath).replace(/^(\.\.(\/|\\|$))+/, '');
-      const filePath = path.join(__dirname, safePath);
-
-      const data = await fs.promises.readFile(filePath);
-      const ext = path.extname(filePath).toLowerCase();
-      const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-
-      return new Response(data, {
-        status: 200,
-        headers: {
-          'Content-Type': contentType,
-          'Cache-Control': 'no-cache',
-          'Access-Control-Allow-Origin': '*',
-        },
-      });
-    } catch (err) {
-      logWatchdog('error', `Protocol failed to load ${request.url}: ${err.message}`);
-      return new Response('Not found', { status: 404 });
-    }
+    const response = await handleRequest(ROOT, request);
+    if (!response.ok) log('error', `app:// ${response.status} for ${request.url}`);
+    return response;
   });
 
-  // 2. Auto-grant camera/media permissions for MediaPipe hand tracking
-  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
-    const allowed = ['media', 'mediaKeySystem', 'fullscreen', 'pointerLock'];
-    callback(allowed.includes(permission));
-  });
-  session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
-    const allowed = ['media', 'mediaKeySystem', 'fullscreen', 'pointerLock'];
-    return allowed.includes(permission);
-  });
+  // Grant the camera (MediaPipe hand tracking) without a permission pop-up covering the wall.
+  const allowed = new Set(['media', 'fullscreen']);
+  session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => callback(allowed.has(permission)));
+  session.defaultSession.setPermissionCheckHandler((_wc, permission) => allowed.has(permission));
 
-  // 3. Prevent display sleep / screensaver during operation
   powerSaveId = powerSaveBlocker.start('prevent-display-sleep');
-  logWatchdog('info', `PowerSaveBlocker active (id=${powerSaveId})`);
+  log('info', `PowerSaveBlocker active (id=${powerSaveId})`);
 
-  // 4. Create initial window and start Watchdog loop
-  activeWindow = createWallWindow({ showImmediately: true });
-  watchdogState.windowCreatedAt = Date.now();
-  watchdogState.lastHeartbeat = Date.now();
+  activeWindow = createWallWindow({ show: true });
+  state.windowCreatedAt = state.lastHeartbeat = Date.now();
   startWatchdogLoop();
 });
 
-// Monitor Chromium child processes (especially the GPU process)
-app.on('child-process-gone', (_event, details) => {
+// The GPU process is shared by all windows; if it dies, WebGL is gone everywhere.
+app.on('child-process-gone', (_e, details) => {
   if (isQuitting) return;
-  logWatchdog('error', `Child process gone: ${details.type} (${details.reason})`, details);
-  if (details.type === 'GPU') {
-    triggerSeamlessRestart(`gpu-process-gone:${details.reason}`);
-  }
+  log('error', `Child process gone: ${details.type} (${details.reason})`, details);
+  if (details.type === 'GPU') triggerSeamlessRestart(`gpu-process-gone:${details.reason}`);
 });
 
 app.on('before-quit', () => {
   isQuitting = true;
-  if (watchdogTimer) clearInterval(watchdogTimer);
-  if (powerSaveId !== null && powerSaveBlocker.isStarted(powerSaveId)) {
-    powerSaveBlocker.stop(powerSaveId);
-  }
+  clearInterval(watchdogTimer);
+  if (powerSaveId !== null && powerSaveBlocker.isStarted(powerSaveId)) powerSaveBlocker.stop(powerSaveId);
 });
 
+// Kiosk behaviour: closing the window does not quit (the watchdog reopens it). Quit with Cmd/Ctrl+Q.
 app.on('window-all-closed', () => {
-  if (isQuitting) {
-    app.quit();
-  }
+  if (isQuitting) app.quit();
 });
 
-// Top-level main process crash protection
 process.on('uncaughtException', (err) => {
-  logWatchdog('error', `Uncaught exception in main process: ${err.message}`, { stack: err.stack });
-  if (!isQuitting && (!activeWindow || activeWindow.isDestroyed())) {
-    triggerSeamlessRestart('main-uncaught-exception');
-  }
+  log('error', `Uncaught exception in main process: ${err.message}`, { stack: err.stack });
+  if (!isQuitting && (!activeWindow || activeWindow.isDestroyed())) triggerSeamlessRestart('main-uncaught-exception');
 });
-
 process.on('unhandledRejection', (reason) => {
-  logWatchdog('error', `Unhandled rejection in main process: ${String(reason)}`);
+  log('error', `Unhandled rejection in main process: ${String(reason)}`);
 });
-

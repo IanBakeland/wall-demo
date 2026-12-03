@@ -2,8 +2,8 @@
   "name": "data-web-wall-demo",
   "productName": "Data Web Wall Demo",
   "version": "1.0.0",
-  "description": "Data Web · Architect@Work Interactive Wall Application with Multi-Layer Watchdog",
-  "main": "main.js",
+  "description": "Data Web · Architect@Work: interactive particle wall with hand tracking, packaged with Electron",
+  "main": "electron/main.js",
   "author": "Architect@Work",
   "license": "ISC",
   "scripts": {
@@ -16,9 +16,9 @@
     "appId": "com.architectatwork.dataweb.walldemo",
     "productName": "Data Web Wall Demo",
     "files": [
-      "main.js",
-      "preload.js",
+      "electron/**/*",
       "index.html",
+      "src/**/*",
       "vendor/**/*",
       "package.json"
     ],
