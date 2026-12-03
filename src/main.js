@@ -41,8 +41,9 @@ camera.position.z = 10;
 const view = { halfHeight: Math.tan(THREE.MathUtils.degToRad(20)) * 10, halfWidth: 0 };
 view.halfWidth = view.halfHeight * camera.aspect;
 
+const _screen = new THREE.Vector3();
 const toScreen = (v) => {
-  const p = v.clone().project(camera);
+  const p = _screen.copy(v).project(camera);
   return [(p.x + 1) / 2 * innerWidth, (1 - p.y) / 2 * innerHeight];
 };
 

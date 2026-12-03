@@ -15,6 +15,7 @@ export function createSimulation(renderer, { nodes, links }, rand, gauss) {
   // Home positions: most particles belong to a material cloud, the rest (filamentShare)
   // sit along a link between two materials. Note: rand() call order defines the web's shape.
   const homeData = new Float32Array(count * 4);
+  const posData = pos0.image.data; // velocity texture stays all zero (createTexture() is zero-filled)
   for (let i = 0; i < count; i++) {
     let x, y, z, mi;
     if (rand() > CFG.filamentShare) {
@@ -29,9 +30,12 @@ export function createSimulation(renderer, { nodes, links }, rand, gauss) {
       y = A.y + (B.y - A.y) * t + gauss() * 0.09;
       z = A.z + (B.z - A.z) * t + gauss() * 0.09;
     }
-    homeData.set([x, y, z, mi], i * 4);
-    pos0.image.data.set([x, y, z, rand()], i * 4);          // w = per-particle seed
-    vel0.image.data.set([0, 0, 0, 0], i * 4);               // w = attachment to a hand
+    const o = i * 4;
+    homeData[o] = posData[o] = x;
+    homeData[o + 1] = posData[o + 1] = y;
+    homeData[o + 2] = posData[o + 2] = z;
+    homeData[o + 3] = mi;
+    posData[o + 3] = rand(); // per-particle seed
   }
   const homeTexture = new THREE.DataTexture(homeData, size, size, THREE.RGBAFormat, THREE.FloatType);
   homeTexture.needsUpdate = true;

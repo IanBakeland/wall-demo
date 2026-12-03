@@ -19,9 +19,10 @@ const makePanner = ctx => new PannerNode(ctx, { panningModel: 'HRTF', distanceMo
 // setTargetAtTime glides instead of jumping, which avoids clicks when positions change every frame.
 function setPos(p, [x, y, z], t, immediate = false) {
   if (!p.positionX) { p.setPosition(x, y, z); return; } // older browsers (no AudioParam positions)
-  for (const [param, v] of [[p.positionX, x], [p.positionY, y], [p.positionZ, z]]) {
-    if (immediate) param.value = v; else param.setTargetAtTime(v, t, 0.12);
-  }
+  if (immediate) { p.positionX.value = x; p.positionY.value = y; p.positionZ.value = z; return; }
+  p.positionX.setTargetAtTime(x, t, 0.12);
+  p.positionY.setTargetAtTime(y, t, 0.12);
+  p.positionZ.setTargetAtTime(z, t, 0.12);
 }
 
 // World position → metres around the listener, who stands ~2 m in front of the screen.

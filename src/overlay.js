@@ -9,6 +9,7 @@ const PREVIEW_W = 240, PREVIEW_H = 180; // must match the #preview canvas size i
 
 export function createOverlay(canvas, preview, video) {
   const ctx = canvas.getContext('2d'), pctx = preview.getContext('2d');
+  let previewShown = false;
 
   function resize(dpr) {
     canvas.width = innerWidth * dpr; canvas.height = innerHeight * dpr;
@@ -42,7 +43,10 @@ export function createOverlay(canvas, preview, video) {
     }
 
     const showPreview = debug && trackingOn;
-    preview.style.display = showPreview ? 'block' : 'none';
+    if (showPreview !== previewShown) { // style writes every frame would trigger style recalcs
+      previewShown = showPreview;
+      preview.style.display = showPreview ? 'block' : 'none';
+    }
     if (showPreview) {
       pctx.save();
       if (CFG.mirror) { pctx.translate(PREVIEW_W, 0); pctx.scale(-1, 1); }

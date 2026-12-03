@@ -8,6 +8,8 @@ import { clamp } from './utils.js';
 const MEDIAPIPE_URL = new URL('../vendor/mediapipe', import.meta.url).href;
 const MODEL_URL = new URL('../vendor/models/hand_landmarker.task', import.meta.url).href;
 const LOST_AFTER_MS = 300; // a tracked hand that is not seen for this long becomes inactive
+// Reused every frame instead of allocating new vectors (avoids garbage-collection hiccups).
+const _prev = new THREE.Vector3(), _vel = new THREE.Vector3(), _mouse = new THREE.Vector3();
 
 export function createHands(count = 2) {
   return Array.from({ length: count }, () => ({
@@ -134,7 +136,7 @@ export function updateHands(hands, { track, mouse, video, view }, dt, now) {
   if (!track.found) {
     const h = hands[0];
     if (mouse.inside) {
-      const t = new THREE.Vector3((mouse.x / innerWidth - 0.5) * 2 * view.halfWidth, (0.5 - mouse.y / innerHeight) * 2 * view.halfHeight, 0);
+      const t = _mouse.set((mouse.x / innerWidth - 0.5) * 2 * view.halfWidth, (0.5 - mouse.y / innerHeight) * 2 * view.halfHeight, 0);
       if (!h.active) { h.pos.copy(t); h.vel.set(0, 0, 0); }
       h.active = true; h.seen = 0; h.target.copy(t); h.pinchT = mouse.down ? 1 : 0;
     } else if (h.seen === 0) h.active = false;
@@ -143,10 +145,10 @@ export function updateHands(hands, { track, mouse, video, view }, dt, now) {
   // Smoothing: frame-rate independent exponential smoothing of position, and a damped
   // velocity estimate (raw camera positions jitter a few pixels per frame).
   for (const h of hands) {
-    const prev = h.pos.clone();
+    _prev.copy(h.pos);
     h.pos.lerp(h.target, 1 - Math.pow(1 - CFG.handSmooth, dt * 60));
     h.pinch += (h.pinchT - h.pinch) * Math.min(1, dt * 10);
-    const v = h.pos.clone().sub(prev).divideScalar(Math.max(dt, 1e-3)).clampLength(0, 12);
-    h.vel.lerp(v, 0.3);
+    _vel.subVectors(h.pos, _prev).divideScalar(Math.max(dt, 1e-3)).clampLength(0, 12);
+    h.vel.lerp(_vel, 0.3);
   }
 }

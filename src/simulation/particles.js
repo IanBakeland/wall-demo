@@ -47,7 +47,7 @@ export function createParticles(sim, nodes, rand, pixelRatio) {
     update(nodes) {
       u.tPos.value = sim.positionTexture;
       u.tVel.value = sim.velocityTexture;
-      u.uMem.value = nodes.map(n => n.mem);
+      nodes.forEach((n, i) => { u.uMem.value[i] = n.mem; }); // in place: no new array per frame
     },
 
     setPixelRatio(pr) { u.uPR.value = pr; },
