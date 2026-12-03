@@ -9,6 +9,7 @@
   "scripts": {
     "start": "env -u ELECTRON_RUN_AS_NODE electron .",
     "test": "node --test",
+    "measure": "node scripts/measure.mjs",
     "vendor": "node scripts/update-vendor.mjs",
     "dist:mac": "electron-builder --mac dmg --arm64",
     "dist:win": "electron-builder --win nsis --x64 --arm64",
