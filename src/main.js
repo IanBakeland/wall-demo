@@ -138,8 +138,10 @@ function updateStats(now) {
     `watchdog     ${watchdog.status}`;
 }
 
-// F / F11 / Esc (fullscreen) are handled by electron/main.js before they reach the page.
+// In Electron, F / F11 / Esc are handled by electron/main.js and never reach the page;
+// the 'f' case below is the fallback for a normal browser.
 window.addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return; // leave Cmd+R, Ctrl+C… to the system
   if (e.key === 'W' && e.shiftKey) { watchdog.simulateCrash('freeze'); return; }
   switch (e.key.toLowerCase()) {
     case 'c': tracking.toggle(); break;
@@ -149,15 +151,23 @@ window.addEventListener('keydown', e => {
     case 'r': nodes.forEach(n => { n.mem = 0; n.opens = 0; }); persist(); break;
     case 's': toggleSound(); break;
     case 't': applyTheme(CFG.theme === 'dark' ? 'light' : 'dark'); persist(); break;
+    case 'f':
+      if (document.fullscreenElement) document.exitFullscreen();
+      else document.documentElement.requestFullscreen().catch(() => {});
+      break;
   }
 });
 
+// Also runs when the window moves to a screen with a different pixel density.
 function resize() {
+  const dpr = Math.min(2, devicePixelRatio);
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
   view.halfWidth = view.halfHeight * camera.aspect;
+  renderer.setPixelRatio(dpr);
   renderer.setSize(innerWidth, innerHeight, false);
-  overlay.resize(Math.min(2, devicePixelRatio));
+  particles.setPixelRatio(dpr); // point sizes are in device pixels
+  overlay.resize(dpr);
 }
 window.addEventListener('resize', resize);
 resize();
@@ -171,7 +181,9 @@ function frame(now) {
   const dt = Number.isFinite(rawDt) && rawDt > 0 ? Math.min(1 / 30, rawDt) : 0.016;
   last = now; time += dt;
   if (!Number.isFinite(time) || time > 1e6) time = 0; // keep shader time bounded (float32 precision), ~11.5 days
-  fps += (1 / Math.max(dt, 1e-3) - fps) * 0.05;
+  // Measure FPS from the real frame time, not the clamped dt (that would never report < 30 fps,
+  // and the watchdog's low-FPS check could never fire). Smoothed so one hitch doesn't count.
+  fps += (1 / Math.max(rawDt > 0 ? rawDt : dt, 1e-3) - fps) * 0.05;
 
   updateHands(hands, { track: tracking, mouse, video, view }, dt, now);
   sim.setHands(hands);
@@ -180,7 +192,7 @@ function frame(now) {
   particles.update(nodes);
   renderer.render(scene, camera);
   cards.update(hands, nodes, toScreen);
-  sound.update(hands, nodes, view);
+  sound.update(hands, nodes, view, dt);
   overlay.draw({ hands, cardSlots: cards.slots, toScreen, view, debug, trackingOn: tracking.on });
   updateStats(now);
 

@@ -50,6 +50,8 @@ export function createParticles(sim, nodes, rand, pixelRatio) {
       u.uMem.value = nodes.map(n => n.mem);
     },
 
+    setPixelRatio(pr) { u.uPR.value = pr; },
+
     setTheme(theme) {
       u.uShadow.value.set(theme.shadow);
       u.uLight.value.set(theme.light);

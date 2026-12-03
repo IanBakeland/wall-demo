@@ -61,11 +61,13 @@ export function createTracking(video, hands, { setMsg, onChange }) {
     }
     track.starting = true;
     setMsg('Starting camera and loading the hand model…');
+    // Camera and model load in parallel. If anything fails, the camera must still be released
+    // (otherwise its light stays on), even if it only opens after the failure.
+    // Wrapped in a promise: on insecure (http://) pages mediaDevices is undefined and would throw here.
+    const cameraReady = Promise.resolve().then(() =>
+      navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 } }, audio: false }));
     try {
-      const [stream, landmarker] = await Promise.all([
-        navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 } }, audio: false }),
-        track.landmarker || loadLandmarker(),
-      ]);
+      const [stream, landmarker] = await Promise.all([cameraReady, track.landmarker || loadLandmarker()]);
       track.landmarker = landmarker; track.stream = stream;
       video.srcObject = stream;
       await video.play();
@@ -74,6 +76,7 @@ export function createTracking(video, hands, { setMsg, onChange }) {
       setMsg('Hold a hand up to the camera.');
       setTimeout(() => setMsg(''), 4000);
     } catch (err) {
+      cameraReady.then(stream => stream.getTracks().forEach(t => t.stop()), () => {});
       setMsg(`Hand tracking unavailable (${err.name || 'error'}: ${err.message}). ` +
         'Open the page via a local server and allow the camera.');
     }

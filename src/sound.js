@@ -105,11 +105,11 @@ export function createSound(handCount) {
     else sound.master.gain.setTargetAtTime(0, t, 0.4); // fade out; the graph keeps running silently
   };
 
-  sound.update = (hands, nodes, view) => {
+  sound.update = (hands, nodes, view, dt) => {
     if (!sound.on) return;
     const t = sound.ctx.currentTime;
     for (const p of sound.pads) {
-      p.angle += p.speed / 60;
+      p.angle += p.speed * dt; // radians per second (was per frame, so 2× faster on a 120 Hz screen)
       setPos(p.pan, [Math.cos(p.angle) * p.r, p.y, Math.sin(p.angle) * p.r], t);
     }
     // The more the web remembers, the warmer and more open the drone.
